@@ -22,6 +22,25 @@ struct VisualEffectBackground: NSViewRepresentable {
     }
 }
 
+enum SwitcherQuickFilter: String, CaseIterable, Identifiable {
+    case all
+    case currentSpace
+    case minimized
+    case pinned
+
+    var id: String { rawValue }
+
+    @MainActor
+    var localizedName: String {
+        switch self {
+        case .all: return L10n.t("Alle", "All")
+        case .currentSpace: return L10n.t("Aktueller Space", "Current Space")
+        case .minimized: return L10n.t("Minimiert", "Minimized")
+        case .pinned: return L10n.t("Angepinnt", "Pinned")
+        }
+    }
+}
+
 @MainActor
 final class SwitcherViewModel: ObservableObject {
     @Published var allWindows: [WindowInfo] = []
@@ -32,8 +51,10 @@ final class SwitcherViewModel: ObservableObject {
         didSet { applySearchFilter() }
     }
     @Published var isSearchActive: Bool = false
+    @Published var quickFilter: SwitcherQuickFilter = .all
     @Published var activeShortcut: ShortcutConfig?
     @Published var hoveredWindowID: String?
+    @Published var selectedWindowIDs: Set<String> = []
 
     var onSelectAndFocus: ((WindowInfo) -> Void)?
     var onCloseWindow: ((WindowInfo) -> Void)?
@@ -42,6 +63,17 @@ final class SwitcherViewModel: ObservableObject {
     var onTogglePin: ((WindowInfo) -> Void)?
     var onSnapWindow: ((WindowInfo, WindowSnapPosition) -> Void)?
     var onSelectionChanged: ((WindowInfo?) -> Void)?
+    var onBatchTile: (([WindowInfo]) -> Void)?
+    var onBatchMinimize: (([WindowInfo]) -> Void)?
+    var onBatchClose: (([WindowInfo]) -> Void)?
+    var onQuitApp: ((WindowInfo) -> Void)?
+    var onHideApp: ((WindowInfo) -> Void)?
+    var onMoveToNextDisplay: ((WindowInfo) -> Void)?
+    var onFocusOnly: ((WindowInfo) -> Void)?
+    var onMinimizeOthers: ((WindowInfo) -> Void)?
+    var onCopyWindowTitle: ((WindowInfo) -> Void)?
+    var onCopyBundleID: ((WindowInfo) -> Void)?
+    var onRevealAppInFinder: ((WindowInfo) -> Void)?
 
     var effectiveStyle: SwitcherStyle {
         activeShortcut?.styleOverride ?? AppSettings.shared.payload.style
@@ -55,12 +87,55 @@ final class SwitcherViewModel: ObservableObject {
     func load(windows: [WindowInfo], shortcut: ShortcutConfig, initialSelection: Int, openSearch: Bool) {
         self.activeShortcut = shortcut
         self.allWindows = windows
+        self.quickFilter = .all
         self.searchQuery = ""
         self.isSearchActive = openSearch
         self.matchedIndicesByID = [:]
         self.filteredWindows = windows
+        self.selectedWindowIDs = []
         self.selectedIndex = windows.isEmpty ? 0 : min(max(0, initialSelection), windows.count - 1)
         onSelectionChanged?(selectedWindow)
+    }
+
+    func count(for filter: SwitcherQuickFilter) -> Int {
+        switch filter {
+        case .all:
+            return allWindows.count
+        case .currentSpace:
+            return allWindows.filter(\.isOnActiveSpace).count
+        case .minimized:
+            return allWindows.filter(\.isMinimized).count
+        case .pinned:
+            return allWindows.filter(\.isPinned).count
+        }
+    }
+
+    func setQuickFilter(_ filter: SwitcherQuickFilter) {
+        guard quickFilter != filter else { return }
+        quickFilter = filter
+        applySearchFilter()
+    }
+
+    func cycleQuickFilter(reverse: Bool = false) {
+        let all = SwitcherQuickFilter.allCases
+        guard let idx = all.firstIndex(of: quickFilter) else {
+            setQuickFilter(.all)
+            return
+        }
+        let nextIdx = reverse ? (idx - 1 + all.count) % all.count : (idx + 1) % all.count
+        setQuickFilter(all[nextIdx])
+    }
+
+    func toggleSelection(for window: WindowInfo) {
+        if selectedWindowIDs.contains(window.id) {
+            selectedWindowIDs.remove(window.id)
+        } else {
+            selectedWindowIDs.insert(window.id)
+        }
+    }
+
+    func clearSelection() {
+        selectedWindowIDs.removeAll()
     }
 
     func updateThumbnail(windowID: CGWindowID, image: NSImage) {
@@ -73,13 +148,25 @@ final class SwitcherViewModel: ObservableObject {
     }
 
     func applySearchFilter() {
+        let baseWindows: [WindowInfo]
+        switch quickFilter {
+        case .all:
+            baseWindows = allWindows
+        case .currentSpace:
+            baseWindows = allWindows.filter(\.isOnActiveSpace)
+        case .minimized:
+            baseWindows = allWindows.filter(\.isMinimized)
+        case .pinned:
+            baseWindows = allWindows.filter(\.isPinned)
+        }
+
         let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         if q.isEmpty {
-            filteredWindows = allWindows
+            filteredWindows = baseWindows
             matchedIndicesByID = [:]
         } else {
             var scored: [(WindowInfo, Int, Set<Int>)] = []
-            for win in allWindows {
+            for win in baseWindows {
                 let titleMatch = FuzzyMatcher.match(query: q, in: win.displayTitle)
                 let appMatch = FuzzyMatcher.match(query: q, in: win.appName)
                 if let tm = titleMatch {
@@ -166,6 +253,8 @@ struct SwitcherView: View {
                 searchBar
             }
 
+            quickFilterBar
+
             if viewModel.filteredWindows.isEmpty {
                 emptyState
             } else {
@@ -177,6 +266,10 @@ struct SwitcherView: View {
                 case .titles:
                     titlesList
                 }
+            }
+
+            if !viewModel.selectedWindowIDs.isEmpty {
+                batchActionBar
             }
 
             footerHintBar
@@ -224,6 +317,47 @@ struct SwitcherView: View {
         )
     }
 
+    // MARK: - Quick Filter Bar
+
+    private var quickFilterBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(SwitcherQuickFilter.allCases) { filter in
+                    let isSelected = viewModel.quickFilter == filter
+                    let count = viewModel.count(for: filter)
+                    Button {
+                        viewModel.setQuickFilter(filter)
+                    } label: {
+                        HStack(spacing: 5) {
+                            Text(filter.localizedName)
+                                .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
+                                .lineLimit(1)
+                            Text("\(count)")
+                                .font(.system(size: 10, weight: .semibold, design: .rounded))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(
+                                    Capsule()
+                                        .fill(isSelected ? Color.white.opacity(0.22) : Color.primary.opacity(0.1))
+                                )
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .foregroundStyle(isSelected ? .white : .secondary)
+                        .background(
+                            Capsule()
+                                .fill(isSelected ? Color.accentColor : Color.primary.opacity(0.07))
+                        )
+                        .contentShape(Rectangle())
+                        .fixedSize(horizontal: true, vertical: false)
+                    }
+                    .buttonStyle(.plain)
+                }
+                Spacer(minLength: 0)
+            }
+        }
+    }
+
     // MARK: - Thumbnails Style (Auto-Sizing Grid)
 
     private var thumbnailsGrid: some View {
@@ -238,6 +372,7 @@ struct SwitcherView: View {
                             window: window,
                             index: index,
                             isSelected: index == viewModel.selectedIndex,
+                            isMultiSelected: viewModel.selectedWindowIDs.contains(window.id),
                             isHovered: viewModel.hoveredWindowID == window.id,
                             matchedIndices: viewModel.matchedIndicesByID[window.id] ?? [],
                             cardWidth: metrics.cardWidth,
@@ -246,7 +381,13 @@ struct SwitcherView: View {
                             showQuickJump: settings.payload.showQuickJumpNumbers && !viewModel.isSearchActive,
                             showHoverActions: settings.payload.showHoverWindowActions,
                             showSnapActions: settings.payload.showWindowSnappingActions,
-                            onSelect: { viewModel.onSelectAndFocus?(window) },
+                            onSelect: {
+                                if NSEvent.modifierFlags.contains(.command) {
+                                    viewModel.toggleSelection(for: window)
+                                } else {
+                                    viewModel.onSelectAndFocus?(window)
+                                }
+                            },
                             onClose: { viewModel.onCloseWindow?(window) },
                             onMinimize: { viewModel.onMinimizeWindow?(window) },
                             onFullscreen: { viewModel.onFullscreenWindow?(window) },
@@ -254,6 +395,9 @@ struct SwitcherView: View {
                             onSnap: { pos in viewModel.onSnapWindow?(window, pos) }
                         )
                         .id(window.id)
+                        .contextMenu {
+                            windowContextMenu(for: window)
+                        }
                         .onHover { hovering in
                             if hovering {
                                 viewModel.hoveredWindowID = window.id
@@ -267,7 +411,7 @@ struct SwitcherView: View {
             }
             .frame(
                 width: CGFloat(metrics.columns) * metrics.cardWidth + CGFloat(max(0, metrics.columns - 1)) * 12 + 4,
-                height: min(maxHeight - 110, CGFloat(metrics.rows) * (metrics.thumbHeight + 44) + CGFloat(max(0, metrics.rows - 1)) * 12 + 4)
+                height: min(max(120, maxHeight - chromeHeight), CGFloat(metrics.rows) * (metrics.thumbHeight + 44) + CGFloat(max(0, metrics.rows - 1)) * 12 + 4)
             )
             .onChange(of: viewModel.selectedIndex) { _, newIdx in
                 if viewModel.filteredWindows.indices.contains(newIdx) {
@@ -336,6 +480,7 @@ struct SwitcherView: View {
                 HStack(spacing: 12) {
                     ForEach(Array(viewModel.filteredWindows.enumerated()), id: \.element.id) { index, window in
                         let isSelected = index == viewModel.selectedIndex
+                        let isMultiSelected = viewModel.selectedWindowIDs.contains(window.id)
                         VStack(spacing: 6) {
                             ZStack(alignment: .topTrailing) {
                                 Image(nsImage: window.appIcon)
@@ -343,6 +488,14 @@ struct SwitcherView: View {
                                     .interpolation(.high)
                                     .frame(width: iconSize, height: iconSize)
                                     .opacity(window.isMinimized || window.isHidden ? 0.55 : 1.0)
+                                    .overlay(alignment: .topLeading) {
+                                        if isMultiSelected {
+                                            Image(systemName: "checkmark.circle.fill")
+                                                .font(.system(size: 14, weight: .bold))
+                                                .foregroundStyle(.white, Color.accentColor)
+                                                .offset(x: -4, y: -4)
+                                        }
+                                    }
 
                                 if window.isPinned {
                                     Image(systemName: "pin.fill")
@@ -363,16 +516,26 @@ struct SwitcherView: View {
                             .padding(10)
                             .background(
                                 RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                    .fill(isSelected ? Color.accentColor.opacity(0.22) : Color.clear)
+                                    .fill(isSelected ? Color.accentColor.opacity(0.22) : (isMultiSelected ? Color.accentColor.opacity(0.12) : Color.clear))
                                     .overlay(
                                         RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                            .strokeBorder(isSelected ? Color.accentColor : Color.clear, lineWidth: 2.5)
+                                            .strokeBorder(
+                                                isSelected ? Color.accentColor : (isMultiSelected ? Color.accentColor.opacity(0.75) : Color.clear),
+                                                lineWidth: isSelected ? 2.5 : (isMultiSelected ? 2 : 0)
+                                            )
                                     )
                             )
                         }
                         .contentShape(Rectangle())
+                        .contextMenu {
+                            windowContextMenu(for: window)
+                        }
                         .onTapGesture {
-                            viewModel.onSelectAndFocus?(window)
+                            if NSEvent.modifierFlags.contains(.command) {
+                                viewModel.toggleSelection(for: window)
+                            } else {
+                                viewModel.onSelectAndFocus?(window)
+                            }
                         }
                     }
                 }
@@ -404,7 +567,14 @@ struct SwitcherView: View {
                 VStack(spacing: 4) {
                     ForEach(Array(viewModel.filteredWindows.enumerated()), id: \.element.id) { index, window in
                         let isSelected = index == viewModel.selectedIndex
+                        let isMultiSelected = viewModel.selectedWindowIDs.contains(window.id)
                         HStack(spacing: 10) {
+                            if isMultiSelected {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(Color.accentColor)
+                            }
+
                             if settings.payload.showQuickJumpNumbers && !viewModel.isSearchActive && index < 9 {
                                 Text("\(index + 1)")
                                     .font(.system(size: 11, weight: .bold, design: .rounded))
@@ -447,21 +617,31 @@ struct SwitcherView: View {
                         .frame(width: rowWidth, alignment: .leading)
                         .background(
                             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .fill(isSelected ? Color.accentColor.opacity(0.28) : Color.clear)
+                                .fill(isSelected ? Color.accentColor.opacity(0.28) : (isMultiSelected ? Color.accentColor.opacity(0.12) : Color.clear))
                                 .overlay(
                                     RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                        .strokeBorder(isSelected ? Color.accentColor : Color.clear, lineWidth: 1.5)
+                                        .strokeBorder(
+                                            isSelected ? Color.accentColor : (isMultiSelected ? Color.accentColor.opacity(0.75) : Color.clear),
+                                            lineWidth: isSelected ? 1.5 : (isMultiSelected ? 1.25 : 0)
+                                        )
                                 )
                         )
                         .contentShape(Rectangle())
                         .id(window.id)
+                        .contextMenu {
+                            windowContextMenu(for: window)
+                        }
                         .onTapGesture {
-                            viewModel.onSelectAndFocus?(window)
+                            if NSEvent.modifierFlags.contains(.command) {
+                                viewModel.toggleSelection(for: window)
+                            } else {
+                                viewModel.onSelectAndFocus?(window)
+                            }
                         }
                     }
                 }
             }
-            .frame(width: rowWidth, height: min(maxHeight - 110, CGFloat(viewModel.filteredWindows.count) * 42 + 8))
+            .frame(width: rowWidth, height: min(max(120, maxHeight - chromeHeight), CGFloat(viewModel.filteredWindows.count) * 42 + 8))
             .onChange(of: viewModel.selectedIndex) { _, newIdx in
                 if viewModel.filteredWindows.indices.contains(newIdx) {
                     proxy.scrollTo(viewModel.filteredWindows[newIdx].id, anchor: .center)
@@ -480,19 +660,109 @@ struct SwitcherView: View {
             Text(L10n.t("Keine passenden Fenster gefunden", "No matching windows found"))
                 .font(.system(size: 14, weight: .medium))
                 .foregroundStyle(.secondary)
+            if viewModel.quickFilter != .all {
+                Button(L10n.t("Filter zurücksetzen", "Reset Filter")) {
+                    viewModel.setQuickFilter(.all)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
         }
         .frame(width: 340, height: 110)
+    }
+
+    private var chromeHeight: CGFloat {
+        let searchHeight: CGFloat = (viewModel.isSearchActive || !viewModel.searchQuery.isEmpty) ? 54 : 0
+        let quickFilterHeight: CGFloat = 38
+        let batchBarHeight: CGFloat = !viewModel.selectedWindowIDs.isEmpty ? 48 : 0
+        return 110 + quickFilterHeight + searchHeight + batchBarHeight
+    }
+
+    private var batchActionBar: some View {
+        let selectedWindows = viewModel.allWindows.filter { viewModel.selectedWindowIDs.contains($0.id) }
+        let hasTileableWindow = selectedWindows.contains { !$0.isWindowlessApp && $0.axWindow != nil }
+
+        return HStack(spacing: 10) {
+            HStack(spacing: 6) {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Color.accentColor)
+                Text("\(viewModel.selectedWindowIDs.count) \(L10n.t("ausgewählt", "selected"))")
+                    .font(.system(size: 12, weight: .semibold))
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 8)
+
+            Button {
+                viewModel.onBatchTile?(selectedWindows)
+            } label: {
+                Label(L10n.t("Kacheln", "Tile"), systemImage: "square.grid.2x2")
+                    .font(.system(size: 11, weight: .semibold))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .disabled(!hasTileableWindow)
+
+            Button {
+                viewModel.onBatchMinimize?(selectedWindows)
+            } label: {
+                Label(L10n.t("Alle minimieren", "Minimize All"), systemImage: "minus.square")
+                    .font(.system(size: 11, weight: .medium))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+
+            Button {
+                viewModel.onBatchClose?(selectedWindows)
+            } label: {
+                Label(L10n.t("Alle schließen", "Close All"), systemImage: "xmark.square")
+                    .font(.system(size: 11, weight: .medium))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+
+            Button {
+                viewModel.clearSelection()
+            } label: {
+                Text(L10n.t("Auswahl aufheben", "Clear"))
+                    .font(.system(size: 11, weight: .medium))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Color.accentColor.opacity(0.12))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(Color.accentColor.opacity(0.35), lineWidth: 1)
+                )
+        )
     }
 
     private var footerHintBar: some View {
         HStack(spacing: 14) {
             hintChip("↩", L10n.t("Fokus", "Focus"))
             hintChip("Space", L10n.t("Suche", "Search"))
+            hintChip("V", L10n.t("Filter", "Filter"))
+            hintChip("O", L10n.t("Nur diese", "Focus Only"))
+            hintChip("S", L10n.t("Auswählen", "Select"))
             hintChip("W", L10n.t("Schließen", "Close"))
             hintChip("M", L10n.t("Minimieren", "Minimize"))
             hintChip("P", L10n.t("Pinnen", "Pin"))
             if settings.payload.showWindowSnappingActions {
-                hintChip("[ ] \\", L10n.t("Andocken", "Snap"))
+                hintChip("L R X", L10n.t("Andocken", "Snap"))
             }
             Spacer(minLength: 0)
             if let shortcutName = viewModel.activeShortcut?.name {
@@ -502,6 +772,128 @@ struct SwitcherView: View {
             }
         }
         .padding(.top, 2)
+    }
+
+    @ViewBuilder
+    private func windowContextMenu(for window: WindowInfo) -> some View {
+        let canManipulateAX = !window.isWindowlessApp && window.axWindow != nil
+
+        Button {
+            viewModel.onSelectAndFocus?(window)
+        } label: {
+            Label(L10n.t("Fokussieren", "Focus"), systemImage: "macwindow")
+        }
+
+        Button {
+            viewModel.onFocusOnly?(window)
+        } label: {
+            Label(L10n.t("Nur diese App fokussieren (Andere ausblenden)", "Focus App Only (Hide Others)"), systemImage: "scope")
+        }
+
+        Button {
+            viewModel.onTogglePin?(window)
+        } label: {
+            Label(
+                window.isPinned ? L10n.t("Lösen", "Unpin") : L10n.t("Anpinnen", "Pin"),
+                systemImage: window.isPinned ? "pin.slash" : "pin"
+            )
+        }
+
+        Divider()
+
+        Button {
+            viewModel.onMinimizeWindow?(window)
+        } label: {
+            Label(
+                window.isMinimized ? L10n.t("Wiederherstellen", "Restore") : L10n.t("Minimieren", "Minimize"),
+                systemImage: window.isMinimized ? "arrow.up.left.and.arrow.down.right" : "minus"
+            )
+        }
+        .disabled(!canManipulateAX)
+
+        Button {
+            viewModel.onFullscreenWindow?(window)
+        } label: {
+            Label(
+                window.isFullscreen ? L10n.t("Vollbild beenden", "Exit Fullscreen") : L10n.t("Vollbild", "Fullscreen"),
+                systemImage: window.isFullscreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right"
+            )
+        }
+        .disabled(!canManipulateAX)
+
+        Menu {
+            Button(L10n.t("Linke Hälfte", "Left Half")) {
+                viewModel.onSnapWindow?(window, .leftHalf)
+            }
+            Button(L10n.t("Rechte Hälfte", "Right Half")) {
+                viewModel.onSnapWindow?(window, .rightHalf)
+            }
+            Button(L10n.t("Maximieren", "Maximize")) {
+                viewModel.onSnapWindow?(window, .maximize)
+            }
+            Button(L10n.t("Zentrieren", "Center")) {
+                viewModel.onSnapWindow?(window, .center)
+            }
+            Divider()
+            Button(L10n.t("Auf nächsten Bildschirm verschieben", "Move to Next Display")) {
+                viewModel.onMoveToNextDisplay?(window)
+            }
+            .disabled(NSScreen.screens.count <= 1)
+        } label: {
+            Label(L10n.t("Andocken", "Snap"), systemImage: "rectangle.split.2x1")
+        }
+        .disabled(!canManipulateAX)
+
+        Button {
+            viewModel.onMinimizeOthers?(window)
+        } label: {
+            Label(L10n.t("Andere Fenster minimieren", "Minimize Other Windows"), systemImage: "minus.rectangle.on.rectangle")
+        }
+
+        Divider()
+
+        Button {
+            viewModel.onHideApp?(window)
+        } label: {
+            Label(
+                window.isHidden ? L10n.t("App einblenden", "Unhide App") : L10n.t("App ausblenden", "Hide App"),
+                systemImage: window.isHidden ? "eye" : "eye.slash"
+            )
+        }
+
+        Button {
+            viewModel.onCloseWindow?(window)
+        } label: {
+            Label(L10n.t("Fenster schließen", "Close Window"), systemImage: "xmark")
+        }
+        .disabled(!canManipulateAX)
+
+        Button(role: .destructive) {
+            viewModel.onQuitApp?(window)
+        } label: {
+            Label(L10n.t("App beenden", "Quit App"), systemImage: "power")
+        }
+
+        Divider()
+
+        Button {
+            viewModel.onCopyWindowTitle?(window)
+        } label: {
+            Label(L10n.t("Fenstertitel kopieren", "Copy Window Title"), systemImage: "doc.on.doc")
+        }
+
+        Button {
+            viewModel.onCopyBundleID?(window)
+        } label: {
+            Label(L10n.t("Bundle-ID kopieren", "Copy Bundle ID"), systemImage: "number")
+        }
+        .disabled(window.bundleIdentifier.isEmpty)
+
+        Button {
+            viewModel.onRevealAppInFinder?(window)
+        } label: {
+            Label(L10n.t("App im Finder zeigen", "Reveal App in Finder"), systemImage: "folder")
+        }
     }
 
     private func hintChip(_ key: String, _ label: String) -> some View {
@@ -527,6 +919,7 @@ private struct ThumbnailCardView: View {
     let window: WindowInfo
     let index: Int
     let isSelected: Bool
+    let isMultiSelected: Bool
     let isHovered: Bool
     let matchedIndices: Set<Int>
     let cardWidth: CGFloat
@@ -565,6 +958,12 @@ private struct ThumbnailCardView: View {
                     Image(systemName: "pin.fill")
                         .font(.system(size: 10))
                         .foregroundStyle(.orange)
+                }
+
+                if isMultiSelected {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
                 }
 
                 if showQuickJump && index < 9 {
@@ -627,12 +1026,12 @@ private struct ThumbnailCardView: View {
         .frame(width: cardWidth)
         .background(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(isSelected ? Color.accentColor.opacity(0.2) : Color.primary.opacity(0.04))
+                .fill(isSelected ? Color.accentColor.opacity(0.2) : (isMultiSelected ? Color.accentColor.opacity(0.11) : Color.primary.opacity(0.04)))
                 .overlay(
                     RoundedRectangle(cornerRadius: 14, style: .continuous)
                         .strokeBorder(
-                            isSelected ? Color.accentColor : Color.primary.opacity(0.08),
-                            lineWidth: isSelected ? 2.5 : 1
+                            isSelected ? Color.accentColor : (isMultiSelected ? Color.accentColor.opacity(0.75) : Color.primary.opacity(0.08)),
+                            lineWidth: isSelected ? 2.5 : (isMultiSelected ? 2 : 1)
                         )
                 )
         )

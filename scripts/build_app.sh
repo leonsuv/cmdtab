@@ -2,9 +2,20 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-CONFIG="${1:-release}"
+CONFIG="release"
+UPDATE_DOCS_ICON=0
+for arg in "$@"; do
+    case "$arg" in
+        --update-docs-icon) UPDATE_DOCS_ICON=1 ;;
+        *) CONFIG="$arg" ;;
+    esac
+done
+
 APP_NAME="CmdTab"
 APP_BUNDLE="$ROOT_DIR/build/${APP_NAME}.app"
+
+echo "🔍 Linting Info.plist..."
+plutil -lint "$ROOT_DIR/Resources/Info.plist"
 
 echo "🔨 Building $APP_NAME ($CONFIG)..."
 cd "$ROOT_DIR"
@@ -25,7 +36,12 @@ cp "$ROOT_DIR/Resources/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
 
 # Bundle all 25 .lproj localization folders
 if [[ -d "$ROOT_DIR/Localization" ]]; then
-    cp -R "$ROOT_DIR/Localization/"*.lproj "$APP_BUNDLE/Contents/Resources/" 2>/dev/null || true
+    shopt -s nullglob
+    lproj_dirs=("$ROOT_DIR/Localization/"*.lproj)
+    shopt -u nullglob
+    if [[ ${#lproj_dirs[@]} -gt 0 ]]; then
+        cp -R "${lproj_dirs[@]}" "$APP_BUNDLE/Contents/Resources/"
+    fi
 fi
 
 # Generate a clean native macOS AppIcon.icns if iconutil is available
@@ -113,19 +129,21 @@ for (px, name) in sizes {
     }
 }
 SWIFT
-    iconutil -c icns "$ICONSET_DIR" -o "$APP_BUNDLE/Contents/Resources/AppIcon.icns" || true
-    mkdir -p "$ROOT_DIR/docs"
-    cp "$ICONSET_DIR/icon_256x256@2x.png" "$ROOT_DIR/docs/icon.png" 2>/dev/null || true
+    iconutil -c icns "$ICONSET_DIR" -o "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
+    if [[ "$UPDATE_DOCS_ICON" -eq 1 ]]; then
+        mkdir -p "$ROOT_DIR/docs"
+        cp "$ICONSET_DIR/icon_256x256@2x.png" "$ROOT_DIR/docs/icon.png"
+    fi
     rm -rf "$ICONSET_DIR"
 fi
 
 SIGN_IDENTITY="CmdTab Local Signing"
-if security find-identity -p codesigning 2>/dev/null | grep -q "$SIGN_IDENTITY"; then
+if security find-identity -p codesigning 2>/dev/null | grep -Fq "$SIGN_IDENTITY"; then
     echo "🔏 Signing $APP_BUNDLE with '$SIGN_IDENTITY' (stable TCC identity)..."
     codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
 else
     echo "🔏 Ad-hoc signing $APP_BUNDLE..."
-    codesign --force --deep --sign - "$APP_BUNDLE" >/dev/null 2>&1 || true
+    codesign --force --deep --sign - "$APP_BUNDLE"
 fi
 
 echo "✅ Built successfully: $APP_BUNDLE"

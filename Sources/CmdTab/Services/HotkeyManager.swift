@@ -29,10 +29,13 @@ enum SwitcherKeyAction {
     case hideApp
     case toggleFullscreen
     case togglePin
+    case toggleSelect
     case snapLeft
     case snapRight
     case snapMaximize
     case toggleSearch
+    case cycleQuickFilter(reverse: Bool)
+    case focusOnly
 }
 
 @MainActor
@@ -206,10 +209,11 @@ final class HotkeyManager: ObservableObject {
                     return nil
                 }
                 if currentModifiers.contains(.command) {
-                    if let action = mapActionKey(keyCode: keyCode) {
+                    let isShiftReverse = currentModifiers.contains(.shift) && !(activeHoldModifiers?.contains(.shift) ?? false)
+                    if let action = mapActionKey(keyCode: keyCode, reverse: isShiftReverse) {
                         delegate.hotkeyDidPressActionKey(action)
-                        return nil
                     }
+                    return nil
                 }
                 if let unicode = extractPrintableString(from: event), !unicode.isEmpty {
                     delegate.hotkeyDidTypeSearchCharacter(unicode)
@@ -225,12 +229,13 @@ final class HotkeyManager: ObservableObject {
                 return nil
             }
 
-            if keyCode == UInt16(kVK_ANSI_Slash) || keyCode == UInt16(kVK_Space) {
+            if keyCode == UInt16(kVK_Space) {
                 delegate.hotkeyDidPressActionKey(.toggleSearch)
                 return nil
             }
 
-            if let action = mapActionKey(keyCode: keyCode) {
+            let isShiftReverse = currentModifiers.contains(.shift) && !(activeHoldModifiers?.contains(.shift) ?? false)
+            if let action = mapActionKey(keyCode: keyCode, reverse: isShiftReverse) {
                 delegate.hotkeyDidPressActionKey(action)
                 return nil
             }
@@ -269,13 +274,13 @@ final class HotkeyManager: ObservableObject {
             }
         }
 
-        // 3. Check global Rectangle-style Window Snapping shortcuts
+        // 3. Check global Rectangle-style Window Snapping shortcuts (deterministic order)
         let snapping = AppSettings.shared.payload.snapping
         if snapping.isEnabled && !currentModifiers.isEmpty {
-            for (rawAction, combo) in snapping.shortcuts {
-                guard combo.keyCode == keyCode,
-                      combo.modifiers == currentModifiers,
-                      let action = SnapAction(rawValue: rawAction) else {
+            for action in SnapAction.allCases {
+                guard let combo = snapping.shortcut(for: action),
+                      combo.keyCode == keyCode,
+                      combo.modifiers == currentModifiers else {
                     continue
                 }
                 if WindowManager.shared.shouldIgnoreShortcutsForFrontmostApp() {
@@ -286,10 +291,26 @@ final class HotkeyManager: ObservableObject {
             }
         }
 
+        // 4. Check saved Workspace Layout shortcuts
+        if !currentModifiers.isEmpty {
+            for layout in AppSettings.shared.payload.workspaceLayouts {
+                guard let combo = layout.shortcut,
+                      combo.keyCode == keyCode,
+                      combo.modifiers == currentModifiers else {
+                    continue
+                }
+                if WindowManager.shared.shouldIgnoreShortcutsForFrontmostApp() {
+                    return Unmanaged.passUnretained(event)
+                }
+                WorkspaceLayoutManager.shared.apply(layout)
+                return nil
+            }
+        }
+
         return Unmanaged.passUnretained(event)
     }
 
-    private func mapActionKey(keyCode: UInt16) -> SwitcherKeyAction? {
+    private func mapActionKey(keyCode: UInt16, reverse: Bool = false) -> SwitcherKeyAction? {
         switch Int(keyCode) {
         case kVK_ANSI_W: return .closeWindow
         case kVK_ANSI_Q: return .quitApp
@@ -297,9 +318,12 @@ final class HotkeyManager: ObservableObject {
         case kVK_ANSI_H: return .hideApp
         case kVK_ANSI_F: return .toggleFullscreen
         case kVK_ANSI_P: return .togglePin
-        case kVK_ANSI_LeftBracket: return .snapLeft
-        case kVK_ANSI_RightBracket: return .snapRight
-        case kVK_ANSI_Backslash: return .snapMaximize
+        case kVK_ANSI_S: return .toggleSelect
+        case kVK_ANSI_L: return .snapLeft
+        case kVK_ANSI_R: return .snapRight
+        case kVK_ANSI_X: return .snapMaximize
+        case kVK_ANSI_V: return .cycleQuickFilter(reverse: reverse)
+        case kVK_ANSI_O: return .focusOnly
         default: return nil
         }
     }

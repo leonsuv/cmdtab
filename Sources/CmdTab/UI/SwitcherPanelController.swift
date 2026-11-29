@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 @MainActor
@@ -10,7 +11,8 @@ final class SwitcherPanelController: HotkeyManagerDelegate {
     private var panel: NSPanel?
     private var hostingView: NSHostingView<SwitcherView>?
     private var globalClickMonitor: Any?
-    private var currentScreen: NSScreen = NSScreen.main ?? NSScreen.screens[0]
+    private var currentScreen: NSScreen? = NSScreen.main ?? NSScreen.screens.first
+    private var cancellables = Set<AnyCancellable>()
 
     private(set) var isSwitcherVisible: Bool = false
 
@@ -28,11 +30,11 @@ final class SwitcherPanelController: HotkeyManagerDelegate {
         }
         viewModel.onCloseWindow = { [weak self] window in
             WindowManager.shared.close(window)
-            self?.refreshAfterMutation(removingWindowID: window.id)
+            self?.refreshAfterMutation(removingWindowIDs: [window.id])
         }
         viewModel.onMinimizeWindow = { [weak self] window in
             WindowManager.shared.toggleMinimize(window)
-            self?.refreshAfterMutation(removingWindowID: nil)
+            self?.refreshAfterMutation(removingWindowIDs: [])
         }
         viewModel.onFullscreenWindow = { [weak self] window in
             WindowManager.shared.toggleFullscreen(window)
@@ -40,7 +42,7 @@ final class SwitcherPanelController: HotkeyManagerDelegate {
         }
         viewModel.onTogglePin = { [weak self] window in
             AppSettings.shared.togglePin(for: window)
-            self?.refreshAfterMutation(removingWindowID: nil)
+            self?.refreshAfterMutation(removingWindowIDs: [])
         }
         viewModel.onSnapWindow = { [weak self] window, pos in
             WindowManager.shared.snap(window, to: pos)
@@ -48,13 +50,87 @@ final class SwitcherPanelController: HotkeyManagerDelegate {
         }
         viewModel.onSelectionChanged = { [weak self] window in
             guard let self, self.isSwitcherVisible else { return }
-            if let window {
-                self.livePreview.showPreview(for: window, on: self.currentScreen)
+            if let window, let screen = self.currentScreen ?? self.resolveTargetScreen() {
+                self.livePreview.showPreview(for: window, on: screen)
                 self.panel?.orderFrontRegardless()
             } else {
                 self.livePreview.hide()
             }
         }
+        viewModel.onBatchTile = { [weak self] _ in
+            guard let self else { return }
+            let selected = self.viewModel.allWindows.filter { self.viewModel.selectedWindowIDs.contains($0.id) }
+            let screen = self.currentScreen ?? self.resolveTargetScreen()
+            self.dismiss()
+            WindowManager.shared.tileWindows(selected, on: screen)
+        }
+        viewModel.onBatchMinimize = { [weak self] _ in
+            guard let self else { return }
+            let selected = self.viewModel.allWindows.filter { self.viewModel.selectedWindowIDs.contains($0.id) }
+            for win in selected {
+                WindowManager.shared.minimize(win)
+            }
+            self.viewModel.clearSelection()
+            self.refreshAfterMutation(removingWindowIDs: [])
+        }
+        viewModel.onBatchClose = { [weak self] _ in
+            guard let self else { return }
+            let selected = self.viewModel.allWindows.filter { self.viewModel.selectedWindowIDs.contains($0.id) }
+            for win in selected {
+                WindowManager.shared.close(win)
+            }
+            self.viewModel.clearSelection()
+            self.refreshAfterMutation(removingWindowIDs: Set(selected.map(\.id)))
+        }
+        viewModel.onQuitApp = { [weak self] window in
+            WindowManager.shared.quitApp(window)
+            self?.refreshAfterMutation(removingWindowIDs: [window.id])
+        }
+        viewModel.onHideApp = { [weak self] window in
+            WindowManager.shared.toggleHideApp(window)
+            self?.refreshAfterMutation(removingWindowIDs: [])
+        }
+        viewModel.onMoveToNextDisplay = { [weak self] window in
+            WindowManager.shared.moveToNextDisplay(window)
+            self?.dismiss()
+        }
+        viewModel.onFocusOnly = { [weak self] window in
+            WindowManager.shared.focusOnly(window)
+            self?.dismiss()
+        }
+        viewModel.onMinimizeOthers = { [weak self] window in
+            WindowManager.shared.minimizeOtherWindows(except: window)
+            self?.refreshAfterMutation(removingWindowIDs: [])
+        }
+        viewModel.onCopyWindowTitle = { window in
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(window.displayTitle, forType: .string)
+        }
+        viewModel.onCopyBundleID = { window in
+            guard !window.bundleIdentifier.isEmpty else { return }
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(window.bundleIdentifier, forType: .string)
+        }
+        viewModel.onRevealAppInFinder = { [weak self] window in
+            self?.dismiss()
+            WindowManager.shared.revealInFinder(window)
+        }
+        viewModel.$selectedWindowIDs
+            .dropFirst()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                guard let self, self.isSwitcherVisible else { return }
+                self.resizeAndCenterPanel()
+            }
+            .store(in: &cancellables)
+        viewModel.$quickFilter
+            .dropFirst()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                guard let self, self.isSwitcherVisible else { return }
+                self.resizeAndCenterPanel()
+            }
+            .store(in: &cancellables)
     }
 
     // MARK: - Public Manual Trigger (e.g. from Menu Bar)
@@ -80,6 +156,7 @@ final class SwitcherPanelController: HotkeyManagerDelegate {
 
         switch behavior {
         case .focus:
+            guard viewModel.selectedWindowIDs.isEmpty else { break }
             if let selected = viewModel.selectedWindow {
                 focusAndDismiss(selected)
             } else {
@@ -120,6 +197,16 @@ final class SwitcherPanelController: HotkeyManagerDelegate {
             }
             resizeAndCenterPanel()
             return
+        case .toggleSelect:
+            if let selected = viewModel.selectedWindow {
+                viewModel.toggleSelection(for: selected)
+                resizeAndCenterPanel()
+            }
+            return
+        case .cycleQuickFilter(let reverse):
+            viewModel.cycleQuickFilter(reverse: reverse)
+            resizeAndCenterPanel()
+            return
         default:
             break
         }
@@ -128,22 +215,22 @@ final class SwitcherPanelController: HotkeyManagerDelegate {
         switch action {
         case .closeWindow:
             WindowManager.shared.close(selected)
-            refreshAfterMutation(removingWindowID: selected.id)
+            refreshAfterMutation(removingWindowIDs: [selected.id])
         case .quitApp:
             WindowManager.shared.quitApp(selected)
-            refreshAfterMutation(removingWindowID: selected.id)
+            refreshAfterMutation(removingWindowIDs: [selected.id])
         case .minimizeWindow:
             WindowManager.shared.toggleMinimize(selected)
-            refreshAfterMutation(removingWindowID: nil)
+            refreshAfterMutation(removingWindowIDs: [])
         case .hideApp:
             WindowManager.shared.toggleHideApp(selected)
-            refreshAfterMutation(removingWindowID: nil)
+            refreshAfterMutation(removingWindowIDs: [])
         case .toggleFullscreen:
             WindowManager.shared.toggleFullscreen(selected)
             dismiss()
         case .togglePin:
             AppSettings.shared.togglePin(for: selected)
-            refreshAfterMutation(removingWindowID: nil)
+            refreshAfterMutation(removingWindowIDs: [])
         case .snapLeft:
             WindowManager.shared.snap(selected, to: .leftHalf)
             dismiss()
@@ -153,7 +240,10 @@ final class SwitcherPanelController: HotkeyManagerDelegate {
         case .snapMaximize:
             WindowManager.shared.snap(selected, to: .maximize)
             dismiss()
-        case .toggleSearch:
+        case .focusOnly:
+            WindowManager.shared.focusOnly(selected)
+            dismiss()
+        case .toggleSearch, .toggleSelect, .cycleQuickFilter:
             break
         }
     }
@@ -180,8 +270,8 @@ final class SwitcherPanelController: HotkeyManagerDelegate {
     // MARK: - Show / Dismiss
 
     private func showSwitcher(for shortcut: ShortcutConfig, reverse: Bool, forceSearch: Bool) {
+        guard let screen = resolveTargetScreen() else { return }
         let windows = WindowManager.shared.fetchWindows(for: shortcut)
-        let screen = resolveTargetScreen()
         self.currentScreen = screen
 
         let releaseBehavior = shortcut.releaseBehaviorOverride ?? AppSettings.shared.payload.releaseBehavior
@@ -229,9 +319,10 @@ final class SwitcherPanelController: HotkeyManagerDelegate {
         WindowManager.shared.focus(window)
     }
 
-    private func refreshAfterMutation(removingWindowID: String?) {
-        if let removingWindowID {
-            viewModel.allWindows.removeAll { $0.id == removingWindowID }
+    private func refreshAfterMutation(removingWindowIDs: Set<String>) {
+        if !removingWindowIDs.isEmpty {
+            viewModel.allWindows.removeAll { removingWindowIDs.contains($0.id) }
+            viewModel.selectedWindowIDs.subtract(removingWindowIDs)
             viewModel.applySearchFilter()
             if viewModel.allWindows.isEmpty {
                 dismiss()
@@ -250,9 +341,11 @@ final class SwitcherPanelController: HotkeyManagerDelegate {
                 return
             }
             let prevIndex = self.viewModel.selectedIndex
+            let validIDs = Set(updated.map(\.id))
             self.viewModel.allWindows = updated
+            self.viewModel.selectedWindowIDs = self.viewModel.selectedWindowIDs.intersection(validIDs)
             self.viewModel.applySearchFilter()
-            self.viewModel.selectedIndex = min(prevIndex, max(0, self.viewModel.filteredWindows.count - 1))
+            self.viewModel.select(index: min(prevIndex, max(0, self.viewModel.filteredWindows.count - 1)))
             self.resizeAndCenterPanel()
         }
     }
@@ -289,10 +382,10 @@ final class SwitcherPanelController: HotkeyManagerDelegate {
     }
 
     private func resizeAndCenterPanel() {
-        guard let panel, let hostingView else { return }
+        guard let panel, let hostingView, let screen = currentScreen ?? resolveTargetScreen() else { return }
         hostingView.layoutSubtreeIfNeeded()
         let fitting = hostingView.fittingSize
-        let vis = currentScreen.visibleFrame
+        let vis = screen.visibleFrame
 
         let w = min(vis.width - 40, max(360, fitting.width))
         let h = min(vis.height - 40, max(120, fitting.height))
@@ -305,15 +398,15 @@ final class SwitcherPanelController: HotkeyManagerDelegate {
         panel.setFrame(NSRect(x: round(x), y: round(y), width: round(w), height: round(h)), display: true)
     }
 
-    private func resolveTargetScreen() -> NSScreen {
+    private func resolveTargetScreen() -> NSScreen? {
         switch AppSettings.shared.payload.displayScreen {
         case .mouseScreen:
             let mouseLoc = NSEvent.mouseLocation
-            return NSScreen.screens.first { $0.frame.contains(mouseLoc) } ?? NSScreen.main ?? NSScreen.screens[0]
+            return NSScreen.screens.first { $0.frame.contains(mouseLoc) } ?? NSScreen.main ?? NSScreen.screens.first
         case .mainScreen:
-            return NSScreen.screens.first ?? NSScreen.main!
+            return NSScreen.screens.first ?? NSScreen.main
         case .activeScreen:
-            return NSScreen.main ?? NSScreen.screens.first!
+            return NSScreen.main ?? NSScreen.screens.first
         }
     }
 
@@ -324,7 +417,8 @@ final class SwitcherPanelController: HotkeyManagerDelegate {
         case .appIcons:
             return max(1, viewModel.filteredWindows.count)
         case .thumbnails:
-            let maxW = currentScreen.visibleFrame.width * CGFloat(AppSettings.shared.payload.maxWidthPercent / 100.0) - 44
+            let screenWidth = (currentScreen ?? resolveTargetScreen())?.visibleFrame.width ?? 1440
+            let maxW = screenWidth * CGFloat(AppSettings.shared.payload.maxWidthPercent / 100.0) - 44
             let cardW: CGFloat = {
                 switch AppSettings.shared.payload.size {
                 case .small: return 185
@@ -346,7 +440,15 @@ final class SwitcherPanelController: HotkeyManagerDelegate {
         removeClickOutsideMonitor()
         globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.dismiss()
+                guard let self else { return }
+                if NSApp.windows.contains(where: { $0.isVisible && $0.level.rawValue >= NSWindow.Level.popUpMenu.rawValue }) {
+                    return
+                }
+                if let panel = self.panel,
+                   panel.frame.contains(NSEvent.mouseLocation) {
+                    return
+                }
+                self.dismiss()
             }
         }
     }

@@ -30,10 +30,14 @@ enum SnapAction: String, Codable, CaseIterable, Identifiable {
     case larger
     case center
     case restore
+    case redoSnap
 
     // Multi-Display
     case nextDisplay
     case previousDisplay
+
+    // Side-Panel (Keep-on-Side)
+    case toggleSidePanel
 
     // No-op (for disabling an edge zone)
     case none
@@ -53,7 +57,8 @@ enum SnapAction: String, Codable, CaseIterable, Identifiable {
     static var rightColumnActions: [SnapAction] {
         [
             .maximize, .almostMaximize, .maximizeHeight,
-            .smaller, .larger, .center, .restore,
+            .smaller, .larger, .center, .restore, .redoSnap,
+            .toggleSidePanel,
             .nextDisplay, .previousDisplay,
             .firstTwoThirds, .lastTwoThirds
         ]
@@ -95,8 +100,10 @@ enum SnapAction: String, Codable, CaseIterable, Identifiable {
         case .larger: return L10n.t("Vergrößern", "Make Larger")
         case .center: return L10n.t("Zentrieren", "Center")
         case .restore: return L10n.t("Wiederherstellen", "Restore")
+        case .redoSnap: return L10n.t("Andocken wiederherstellen", "Redo Snap")
         case .nextDisplay: return L10n.t("Nächster Bildschirm", "Next Display")
         case .previousDisplay: return L10n.t("Vorheriger Bildschirm", "Previous Display")
+        case .toggleSidePanel: return L10n.t("Seitenleiste umschalten", "Toggle Side-Panel")
         case .none: return L10n.t("Deaktiviert", "Disabled")
         }
     }
@@ -144,6 +151,42 @@ enum SnapEdgeZone: String, Codable, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+enum SidePanelEdge: String, Codable, CaseIterable, Identifiable {
+    case left
+    case right
+
+    var id: String { rawValue }
+
+    @MainActor
+    var localizedName: String {
+        switch self {
+        case .left: return L10n.t("Links", "Left")
+        case .right: return L10n.t("Rechts", "Right")
+        }
+    }
+}
+
+struct SidePanelSettings: Codable, Equatable {
+    var edge: SidePanelEdge = .right
+    var widthPoints: Double = 360
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        edge = try c.decodeIfPresent(SidePanelEdge.self, forKey: .edge) ?? .right
+        widthPoints = try c.decodeIfPresent(Double.self, forKey: .widthPoints) ?? 360
+    }
+}
+
+struct AutoSnapRule: Codable, Identifiable, Equatable {
+    var id: UUID = UUID()
+    var bundleIdentifier: String
+    var appName: String
+    var action: SnapAction
+    var isEnabled: Bool = true
+}
+
 struct WindowSnappingSettings: Codable, Equatable {
     var isEnabled: Bool = true
     var dragToSnapEnabled: Bool = true
@@ -156,6 +199,7 @@ struct WindowSnappingSettings: Codable, Equatable {
     var moveCursorAcrossScreens: Bool = false
     var doubleClickTitleBarToMaximize: Bool = false
     var stageManagerMargin: Double = 0
+    var sidePanel: SidePanelSettings = SidePanelSettings()
 
     /// Keyed by SnapAction.rawValue
     var shortcuts: [String: SnapKeyCombo] = WindowSnappingSettings.defaultShortcuts()
@@ -163,12 +207,38 @@ struct WindowSnappingSettings: Codable, Equatable {
     /// Keyed by SnapEdgeZone.rawValue -> SnapAction.rawValue
     var edgeZones: [String: SnapAction] = WindowSnappingSettings.defaultEdgeZones()
 
+    /// Per-app automatic window snapping rules
+    var autoSnapRules: [AutoSnapRule] = []
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        isEnabled = try c.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
+        dragToSnapEnabled = try c.decodeIfPresent(Bool.self, forKey: .dragToSnapEnabled) ?? true
+        restoreOnDrag = try c.decodeIfPresent(Bool.self, forKey: .restoreOnDrag) ?? true
+        hapticFeedback = try c.decodeIfPresent(Bool.self, forKey: .hapticFeedback) ?? true
+        animateFootprint = try c.decodeIfPresent(Bool.self, forKey: .animateFootprint) ?? true
+        windowGap = try c.decodeIfPresent(Double.self, forKey: .windowGap) ?? 0
+        repeatedCommandBehavior = try c.decodeIfPresent(RepeatedSnapBehavior.self, forKey: .repeatedCommandBehavior) ?? .cycleThirds
+        moveCursorAcrossScreens = try c.decodeIfPresent(Bool.self, forKey: .moveCursorAcrossScreens) ?? false
+        doubleClickTitleBarToMaximize = try c.decodeIfPresent(Bool.self, forKey: .doubleClickTitleBarToMaximize) ?? false
+        stageManagerMargin = try c.decodeIfPresent(Double.self, forKey: .stageManagerMargin) ?? 0
+        sidePanel = try c.decodeIfPresent(SidePanelSettings.self, forKey: .sidePanel) ?? SidePanelSettings()
+        shortcuts = try c.decodeIfPresent([String: SnapKeyCombo].self, forKey: .shortcuts) ?? Self.defaultShortcuts()
+        edgeZones = try c.decodeIfPresent([String: SnapAction].self, forKey: .edgeZones) ?? Self.defaultEdgeZones()
+        autoSnapRules = try c.decodeIfPresent([AutoSnapRule].self, forKey: .autoSnapRules) ?? []
+    }
+
     func shortcut(for action: SnapAction) -> SnapKeyCombo? {
         shortcuts[action.rawValue]
     }
 
     mutating func setShortcut(_ combo: SnapKeyCombo?, for action: SnapAction) {
         if let combo {
+            for (existingKey, existingCombo) in shortcuts where existingKey != action.rawValue && existingCombo == combo {
+                shortcuts.removeValue(forKey: existingKey)
+            }
             shortcuts[action.rawValue] = combo
         } else {
             shortcuts.removeValue(forKey: action.rawValue)
@@ -207,10 +277,11 @@ struct WindowSnappingSettings: Codable, Equatable {
 
             SnapAction.maximize.rawValue:       SnapKeyCombo(modifiers: ctrlOpt, keyCode: UInt16(kVK_Return)),
             SnapAction.maximizeHeight.rawValue: SnapKeyCombo(modifiers: ctrlOptShift, keyCode: UInt16(kVK_UpArrow)),
-            SnapAction.smaller.rawValue:        SnapKeyCombo(modifiers: ctrlOpt, keyCode: UInt16(kVK_ANSI_Minus)),
-            SnapAction.larger.rawValue:         SnapKeyCombo(modifiers: ctrlOpt, keyCode: UInt16(kVK_ANSI_Equal)),
+            SnapAction.smaller.rawValue:        SnapKeyCombo(modifiers: ctrlOpt, keyCode: UInt16(kVK_ANSI_S)),
+            SnapAction.larger.rawValue:         SnapKeyCombo(modifiers: ctrlOpt, keyCode: UInt16(kVK_ANSI_L)),
             SnapAction.center.rawValue:         SnapKeyCombo(modifiers: ctrlOpt, keyCode: UInt16(kVK_ANSI_C)),
             SnapAction.restore.rawValue:        SnapKeyCombo(modifiers: ctrlOpt, keyCode: UInt16(kVK_Delete)),
+            SnapAction.toggleSidePanel.rawValue: SnapKeyCombo(modifiers: ctrlOpt, keyCode: UInt16(kVK_ANSI_P)),
 
             SnapAction.nextDisplay.rawValue:     SnapKeyCombo(modifiers: ctrlOptCmd, keyCode: UInt16(kVK_RightArrow)),
             SnapAction.previousDisplay.rawValue: SnapKeyCombo(modifiers: ctrlOptCmd, keyCode: UInt16(kVK_LeftArrow))

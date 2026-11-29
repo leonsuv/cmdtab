@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 @MainActor
 final class SnappingUIState: ObservableObject {
@@ -7,6 +8,7 @@ final class SnappingUIState: ObservableObject {
 
     @Published var selectedTab: Int = 0
     @Published var recordingAction: SnapAction? = nil
+    @Published var selectedAutoSnapRuleID: UUID? = nil
     var monitor: Any?
 
     func startRecording(for action: SnapAction) {
@@ -23,7 +25,12 @@ final class SnappingUIState: ObservableObject {
             let mods = ModifierFlags.from(nsFlags: event.modifierFlags)
             guard !mods.isEmpty else { return nil }
             let combo = SnapKeyCombo(modifiers: mods, keyCode: event.keyCode)
-            AppSettings.shared.payload.snapping.setShortcut(combo, for: action)
+            var payload = AppSettings.shared.payload
+            payload.snapping.setShortcut(combo, for: action)
+            for idx in payload.workspaceLayouts.indices where payload.workspaceLayouts[idx].shortcut == combo {
+                payload.workspaceLayouts[idx].shortcut = nil
+            }
+            AppSettings.shared.payload = payload
             self.stopRecording()
             return nil
         }
@@ -65,6 +72,7 @@ struct SnappingSettingsView: View {
                 Text(L10n.t("Tastaturkurzbefehle", "Keyboard Shortcuts")).tag(0)
                 Text(L10n.t("Schnappbereiche", "Snap Areas")).tag(1)
                 Text(L10n.t("Einstellungen", "Settings")).tag(2)
+                Text(L10n.t("Auto-Snap", "Auto-Snap")).tag(3)
             }
             .pickerStyle(.segmented)
 
@@ -73,12 +81,20 @@ struct SnappingSettingsView: View {
                     shortcutsTab
                 } else if ui.selectedTab == 1 {
                     snapAreasTab
-                } else {
+                } else if ui.selectedTab == 2 {
                     snappingOptionsTab
+                } else {
+                    autoSnapTab
                 }
             }
             .disabled(!settings.payload.snapping.isEnabled)
             .opacity(settings.payload.snapping.isEnabled ? 1.0 : 0.5)
+        }
+        .onChange(of: ui.selectedTab) { _ in
+            ui.stopRecording()
+        }
+        .onChange(of: settings.payload.snapping.isEnabled) { _ in
+            ui.stopRecording()
         }
         .onDisappear { ui.stopRecording() }
     }
@@ -310,14 +326,224 @@ struct SnappingSettingsView: View {
             .padding(16)
             .background(cardBackground)
 
+            VStack(alignment: .leading, spacing: 14) {
+                Text(L10n.t("Seitenleisten-Modus (Keep-on-Side)", "Side-Panel Mode (Keep-on-Side)"))
+                    .font(.system(size: 13, weight: .semibold))
+
+                HStack(spacing: 12) {
+                    Text(L10n.t("Position", "Edge"))
+                        .font(.system(size: 13))
+                        .lineLimit(1)
+                    Spacer()
+                    Picker("", selection: $settings.payload.snapping.sidePanel.edge) {
+                        ForEach(SidePanelEdge.allCases) { edge in
+                            Text(edge.localizedName).tag(edge)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 180)
+                }
+
+                Divider()
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 12) {
+                        Text(L10n.t("Breite", "Width"))
+                            .font(.system(size: 13))
+                            .lineLimit(1)
+                        Slider(value: $settings.payload.snapping.sidePanel.widthPoints, in: 260...600, step: 10)
+                        Text("\(Int(settings.payload.snapping.sidePanel.widthPoints)) px")
+                            .font(.system(size: 12, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 56, alignment: .trailing)
+                    }
+                    Text(L10n.t(
+                        "Fixiert ein Fenster am Rand. Alle angedockten oder gekachelten Fenster lassen automatisch Platz für die Seitenleiste.",
+                        "Pins a window to the screen edge. All snapped and tiled windows automatically leave space for the side-panel."
+                    ))
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                }
+            }
+            .padding(16)
+            .background(cardBackground)
+            .onChange(of: settings.payload.snapping.sidePanel) { _, _ in
+                WindowSnapManager.shared.repositionSidePanelIfActive()
+            }
+
             HStack {
                 Button(L10n.t("Standard-Tastaturkurzbefehle wiederherstellen", "Restore Default Shortcuts")) {
-                    settings.payload.snapping.shortcuts = WindowSnappingSettings.defaultShortcuts()
-                    settings.payload.snapping.edgeZones = WindowSnappingSettings.defaultEdgeZones()
+                    var payload = settings.payload
+                    let defaults = WindowSnappingSettings.defaultShortcuts()
+                    payload.snapping.shortcuts = defaults
+                    payload.snapping.edgeZones = WindowSnappingSettings.defaultEdgeZones()
+                    for idx in payload.workspaceLayouts.indices {
+                        if let shortcut = payload.workspaceLayouts[idx].shortcut,
+                           defaults.values.contains(shortcut) {
+                            payload.workspaceLayouts[idx].shortcut = nil
+                        }
+                    }
+                    settings.payload = payload
                 }
                 Spacer()
             }
         }
+    }
+
+    // MARK: - Tab 4: Per-App Auto-Snap Rules
+
+    private var autoSnapTab: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(L10n.t("Automatische App-Regeln", "Per-App Auto-Snap Rules"))
+                        .font(.system(size: 13, weight: .semibold))
+                    Text(L10n.t(
+                        "Neue Fenster ausgewählter Apps werden beim Starten oder Aktivieren automatisch in die gewählte Zone geschoben.",
+                        "New windows of selected apps are automatically snapped to the chosen zone when launched or activated."
+                    ))
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button {
+                    pickAppForAutoSnap()
+                } label: {
+                    Label(L10n.t("App hinzufügen…", "Add App…"), systemImage: "plus")
+                }
+                .buttonStyle(.borderedProminent)
+            }
+            .padding(14)
+            .background(cardBackground)
+
+            if settings.payload.snapping.autoSnapRules.isEmpty {
+                VStack(spacing: 10) {
+                    Image(systemName: "app.badge.checkmark")
+                        .font(.system(size: 30, weight: .light))
+                        .foregroundStyle(.secondary)
+                    Text(L10n.t("Keine Auto-Snap-Regeln konfiguriert", "No Auto-Snap Rules Configured"))
+                        .font(.system(size: 13, weight: .semibold))
+                    Text(L10n.t(
+                        "Füge Apps hinzu (z. B. Safari links, Terminal rechts), um neue Fenster automatisch anzuordnen.",
+                        "Add apps (e.g. Safari on Left Half, Terminal on Right Half) to automatically tile new windows."
+                    ))
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 400)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 32)
+                .padding(.horizontal, 16)
+                .background(cardBackground)
+            } else {
+                VStack(spacing: 8) {
+                    ForEach($settings.payload.snapping.autoSnapRules) { $rule in
+                        let isSelected = ui.selectedAutoSnapRuleID == rule.id
+                        HStack(spacing: 10) {
+                            Image(nsImage: appIcon(for: rule.bundleIdentifier))
+                                .resizable()
+                                .frame(width: 26, height: 26)
+
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(rule.appName)
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .lineLimit(1)
+                                Text(rule.bundleIdentifier)
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+
+                            SnapMiniIcon(action: rule.action)
+                                .frame(width: 24, height: 16)
+
+                            Picker("", selection: $rule.action) {
+                                ForEach(SnapAction.snapZoneChoices) { action in
+                                    Text(action.localizedName).tag(action)
+                                }
+                            }
+                            .labelsHidden()
+                            .frame(width: 165)
+
+                            Toggle("", isOn: $rule.isEnabled)
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                                .controlSize(.small)
+
+                            Button(role: .destructive) {
+                                let ruleID = rule.id
+                                settings.payload.snapping.autoSnapRules.removeAll { $0.id == ruleID }
+                                if ui.selectedAutoSnapRuleID == ruleID {
+                                    ui.selectedAutoSnapRuleID = nil
+                                }
+                            } label: {
+                                Image(systemName: "trash")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 24, height: 24)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(isSelected ? Color.accentColor.opacity(0.12) : Color.primary.opacity(0.035))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .strokeBorder(isSelected ? Color.accentColor.opacity(0.45) : Color.clear, lineWidth: 1)
+                                )
+                        )
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            ui.selectedAutoSnapRuleID = rule.id
+                        }
+                    }
+                }
+                .padding(14)
+                .background(cardBackground)
+            }
+        }
+    }
+
+    private func pickAppForAutoSnap() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.application]
+        panel.directoryURL = URL(fileURLWithPath: "/Applications")
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK,
+              let url = panel.url,
+              let bundle = Bundle(url: url),
+              let bid = bundle.bundleIdentifier else {
+            return
+        }
+
+        let name = (bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
+            ?? (bundle.object(forInfoDictionaryKey: "CFBundleName") as? String)
+            ?? url.deletingPathExtension().lastPathComponent
+
+        if let existingIdx = settings.payload.snapping.autoSnapRules.firstIndex(where: {
+            $0.bundleIdentifier.caseInsensitiveCompare(bid) == .orderedSame
+        }) {
+            settings.payload.snapping.autoSnapRules[existingIdx].appName = name
+            settings.payload.snapping.autoSnapRules[existingIdx].isEnabled = true
+            ui.selectedAutoSnapRuleID = settings.payload.snapping.autoSnapRules[existingIdx].id
+        } else {
+            let newRule = AutoSnapRule(bundleIdentifier: bid, appName: name, action: .leftHalf, isEnabled: true)
+            settings.payload.snapping.autoSnapRules.append(newRule)
+            ui.selectedAutoSnapRuleID = newRule.id
+        }
+    }
+
+    private func appIcon(for bundleID: String) -> NSImage {
+        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+            return NSWorkspace.shared.icon(forFile: url.path)
+        }
+        return NSWorkspace.shared.icon(for: .applicationBundle)
     }
 
     private var cardBackground: some View {
@@ -367,8 +593,10 @@ private struct SnapMiniIcon: View {
         case .smaller: return "minus"
         case .larger: return "plus"
         case .restore: return "arrow.uturn.backward"
+        case .redoSnap: return "arrow.uturn.forward"
         case .nextDisplay: return "chevron.right"
         case .previousDisplay: return "chevron.left"
+        case .toggleSidePanel: return "sidebar.right"
         default: return nil
         }
     }

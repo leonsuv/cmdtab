@@ -414,7 +414,9 @@ final class WindowManager {
             }
         }
 
-        ScreenCaptureService.shared.pruneCache(keeping: discoveredWindowIDs)
+        let liveWindowIDs = Set(cgByID.keys).union(discoveredWindowIDs)
+        ScreenCaptureService.shared.pruneCache(keeping: liveWindowIDs)
+        WindowSnapManager.shared.pruneStaleWindows(keeping: liveWindowIDs)
 
         let sortedNormal = sortWindows(normalItems, by: shortcut.sortOrder, groupByApp: shortcut.groupByApp)
         let sortedEnd = sortWindows(endItems, by: shortcut.sortOrder, groupByApp: shortcut.groupByApp)
@@ -534,6 +536,11 @@ final class WindowManager {
         AXUIElementSetAttributeValue(axWin, kAXMinimizedAttribute as CFString, target)
     }
 
+    func minimize(_ window: WindowInfo) {
+        guard let axWin = window.axWindow else { return }
+        AXUIElementSetAttributeValue(axWin, kAXMinimizedAttribute as CFString, kCFBooleanTrue)
+    }
+
     func toggleFullscreen(_ window: WindowInfo) {
         guard let axWin = window.axWindow else { return }
         let target: CFBoolean = window.isFullscreen ? kCFBooleanFalse : kCFBooleanTrue
@@ -562,61 +569,117 @@ final class WindowManager {
         app.terminate()
     }
 
+    func focusOnly(_ window: WindowInfo) {
+        focus(window)
+        let selfPID = ProcessInfo.processInfo.processIdentifier
+        for app in NSWorkspace.shared.runningApplications {
+            guard app.activationPolicy == .regular,
+                  !app.isTerminated,
+                  app.processIdentifier != window.pid,
+                  app.processIdentifier != selfPID else {
+                continue
+            }
+            app.hide()
+        }
+    }
+
+    func minimizeOtherWindows(except target: WindowInfo) {
+        let permissiveShortcut = ShortcutConfig(
+            name: "Minimize Others",
+            holdModifiers: [],
+            triggerKeyCode: 0,
+            appFilter: .allApps,
+            spaceFilter: .allSpaces,
+            screenFilter: .allScreens,
+            showMinimized: .hide,
+            showHidden: .hide,
+            showFullscreen: .hide,
+            showWindowlessApps: .hide
+        )
+        let windows = fetchWindows(for: permissiveShortcut)
+        for win in windows {
+            guard win.id != target.id,
+                  !win.isWindowlessApp,
+                  !win.isMinimized,
+                  !win.isFullscreen,
+                  !win.isPinned else {
+                continue
+            }
+            minimize(win)
+        }
+    }
+
+    func moveToNextDisplay(_ window: WindowInfo) {
+        guard let axWin = window.axWindow else { return }
+        WindowSnapManager.shared.execute(.nextDisplay, on: axWin, bypassEnabledCheck: true)
+        focus(window)
+    }
+
+    func revealInFinder(_ window: WindowInfo) {
+        guard let url = NSRunningApplication(processIdentifier: window.pid)?.bundleURL else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([url])
+    }
+
     /// Bonus Feature: Snap any window to Left Half, Right Half, Maximize, or Center directly from the switcher!
     func snap(_ window: WindowInfo, to position: WindowSnapPosition) {
         guard let axWin = window.axWindow else { return }
-        if window.isMinimized {
-            AXUIElementSetAttributeValue(axWin, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
-        }
-        if window.isFullscreen {
-            AXUIElementSetAttributeValue(axWin, "AXFullScreen" as CFString, kCFBooleanFalse)
-        }
-
-        let targetScreen = Self.screen(for: window.frame) ?? NSScreen.main ?? NSScreen.screens.first
-        guard let screen = targetScreen else { return }
-
-        // Convert Cocoa visibleFrame (bottom-left origin) to Accessibility/Quartz coordinates (top-left origin of primary screen)
-        let primaryHeight = NSScreen.screens.first?.frame.height ?? screen.frame.height
-        let vis = screen.visibleFrame
-        let axVisible = CGRect(
-            x: vis.origin.x,
-            y: primaryHeight - (vis.origin.y + vis.height),
-            width: vis.width,
-            height: vis.height
-        )
-
-        let targetRect: CGRect
+        let action: SnapAction
         switch position {
         case .leftHalf:
-            targetRect = CGRect(x: axVisible.minX, y: axVisible.minY, width: axVisible.width / 2, height: axVisible.height)
+            action = .leftHalf
         case .rightHalf:
-            targetRect = CGRect(x: axVisible.minX + axVisible.width / 2, y: axVisible.minY, width: axVisible.width / 2, height: axVisible.height)
+            action = .rightHalf
         case .topHalf:
-            targetRect = CGRect(x: axVisible.minX, y: axVisible.minY, width: axVisible.width, height: axVisible.height / 2)
+            action = .topHalf
         case .bottomHalf:
-            targetRect = CGRect(x: axVisible.minX, y: axVisible.minY + axVisible.height / 2, width: axVisible.width, height: axVisible.height / 2)
+            action = .bottomHalf
         case .maximize:
-            targetRect = axVisible
+            action = .maximize
         case .center:
-            let w = min(axVisible.width * 0.72, max(window.frame.width, 800))
-            let h = min(axVisible.height * 0.78, max(window.frame.height, 600))
-            targetRect = CGRect(
-                x: axVisible.minX + (axVisible.width - w) / 2,
-                y: axVisible.minY + (axVisible.height - h) / 2,
-                width: w,
-                height: h
-            )
+            action = .center
+        }
+        WindowSnapManager.shared.execute(action, on: axWin, bypassEnabledCheck: true)
+        focus(window)
+    }
+
+    func tileWindows(_ windows: [WindowInfo], on screen: NSScreen?) {
+        let tileable = windows.filter { !$0.isWindowlessApp && $0.axWindow != nil }
+        guard !tileable.isEmpty else { return }
+        guard let targetScreen = screen ?? NSScreen.main ?? NSScreen.screens.first else { return }
+
+        var hadHiddenApp = false
+        for win in tileable {
+            if let app = NSRunningApplication(processIdentifier: win.pid), app.isHidden {
+                app.unhide()
+                hadHiddenApp = true
+            }
         }
 
-        var origin = targetRect.origin
-        var size = targetRect.size
-        if let posVal = AXValueCreate(.cgPoint, &origin) {
-            AXUIElementSetAttributeValue(axWin, kAXPositionAttribute as CFString, posVal)
+        let axWindows = tileable.compactMap(\.axWindow)
+        WindowSnapManager.shared.tileWindows(axWindows, on: targetScreen, hadHiddenApp: hadHiddenApp)
+
+        var activatedPIDs = Set<pid_t>()
+        for win in tileable {
+            if let app = NSRunningApplication(processIdentifier: win.pid) {
+                if !activatedPIDs.contains(win.pid) {
+                    activatedPIDs.insert(win.pid)
+                    _ = app.activate(options: [.activateIgnoringOtherApps])
+                }
+            }
+            if let axWin = win.axWindow {
+                AXUIElementPerformAction(axWin, kAXRaiseAction as CFString)
+            }
         }
-        if let sizeVal = AXValueCreate(.cgSize, &size) {
-            AXUIElementSetAttributeValue(axWin, kAXSizeAttribute as CFString, sizeVal)
+
+        if let first = tileable.first {
+            let axApp = AXUIElementCreateApplication(first.pid)
+            AXUIElementSetAttributeValue(axApp, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+            if let axWin = first.axWindow {
+                AXUIElementSetAttributeValue(axWin, kAXMainAttribute as CFString, kCFBooleanTrue)
+                AXUIElementSetAttributeValue(axWin, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+            }
+            _ = NSRunningApplication(processIdentifier: first.pid)?.activate(options: [.activateIgnoringOtherApps])
         }
-        focus(window)
     }
 
     // MARK: - AX & Geometry Helpers
@@ -656,13 +719,17 @@ final class WindowManager {
         var sizeRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &posRef) == .success,
               AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &sizeRef) == .success,
-              let posRef, let sizeRef else {
+              let posRef, let sizeRef,
+              CFGetTypeID(posRef) == AXValueGetTypeID(),
+              CFGetTypeID(sizeRef) == AXValueGetTypeID() else {
             return nil
         }
         var point = CGPoint.zero
         var size = CGSize.zero
-        AXValueGetValue(posRef as! AXValue, .cgPoint, &point)
-        AXValueGetValue(sizeRef as! AXValue, .cgSize, &size)
+        guard AXValueGetValue(posRef as! AXValue, .cgPoint, &point),
+              AXValueGetValue(sizeRef as! AXValue, .cgSize, &size) else {
+            return nil
+        }
         return CGRect(origin: point, size: size)
     }
 

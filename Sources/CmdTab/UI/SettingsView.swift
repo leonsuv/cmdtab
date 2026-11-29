@@ -7,6 +7,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
     case appearance
     case controls
     case snapping
+    case workspaces
     case general
     case exceptions
     case extras
@@ -18,6 +19,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .appearance: return "paintpalette"
         case .controls: return "command"
         case .snapping: return "rectangle.split.2x2"
+        case .workspaces: return "rectangle.3.group"
         case .general: return "gearshape"
         case .exceptions: return "hand.raised"
         case .extras: return "sparkles"
@@ -30,6 +32,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .appearance: return L10n.t("Darstellung", "Appearance")
         case .controls: return L10n.t("Steuerung", "Controls")
         case .snapping: return L10n.t("Fenster-Snapping", "Window Snapping")
+        case .workspaces: return L10n.t("Arbeitsbereiche", "Workspaces")
         case .general: return L10n.t("Allgemein", "General")
         case .exceptions: return L10n.t("Ausnahmen", "Exceptions")
         case .extras: return L10n.t("Extras & Tipps", "Extras & Tips")
@@ -198,6 +201,8 @@ struct SettingsView: View {
                     controlsSection
                 case .snapping:
                     SnappingSettingsView()
+                case .workspaces:
+                    WorkspacesSettingsView()
                 case .general:
                     generalSection
                 case .exceptions:
@@ -745,14 +750,14 @@ struct SettingsView: View {
 
                 VStack(spacing: 6) {
                     cheatRow("1 – 9", L10n.t("Sofort zum Fenster 1–9 springen", "Jump directly to window 1–9"))
-                    cheatRow("Space / /", L10n.t("Live-Suche (Fuzzy-Filter) ein-/ausschalten", "Toggle live fuzzy search"))
+                    cheatRow("Space", L10n.t("Live-Suche (Fuzzy-Filter) ein-/ausschalten", "Toggle live fuzzy search"))
                     cheatRow("W", L10n.t("Ausgewähltes Fenster schließen", "Close selected window"))
                     cheatRow("Q", L10n.t("App des ausgewählten Fensters beenden", "Quit app of selected window"))
                     cheatRow("M", L10n.t("Fenster minimieren / wiederherstellen", "Minimize / restore window"))
                     cheatRow("H", L10n.t("App ausblenden / einblenden", "Hide / unhide app"))
                     cheatRow("F", L10n.t("Vollbildmodus umschalten", "Toggle fullscreen"))
                     cheatRow("P", L10n.t("Fenster oben anpinnen (Favorit)", "Pin window to the front (Favorite)"))
-                    cheatRow("[  /  ]  /  \\", L10n.t("Fenster links / rechts andocken oder maximieren", "Snap window left / right or maximize"))
+                    cheatRow("L  /  R  /  X", L10n.t("Fenster links / rechts andocken oder maximieren", "Snap window left / right or maximize"))
                     cheatRow("↑ ↓ ← →", L10n.t("Im Raster oder der Liste navigieren", "Navigate grid or list"))
                     cheatRow("Esc", L10n.t("Wechsler schließen ohne zu wechseln", "Cancel without switching"))
                 }

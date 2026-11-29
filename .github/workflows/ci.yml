@@ -1,0 +1,27 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Lint Info.plist
+        run: plutil -lint Resources/Info.plist
+
+      - name: Verify zero @State usage
+        run: '! grep -rn "@State\b" Sources/CmdTab/'
+
+      - name: Build (release)
+        run: swift build -c release

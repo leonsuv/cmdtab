@@ -278,6 +278,9 @@ struct SettingsPayload: Codable {
     // Rectangle-style Window Snapping
     var snapping: WindowSnappingSettings = WindowSnappingSettings()
 
+    // Saved Workspace Layouts
+    var workspaceLayouts: [WorkspaceLayout] = []
+
     init() {}
 
     init(from decoder: Decoder) throws {
@@ -304,6 +307,7 @@ struct SettingsPayload: Codable {
         exceptions = try c.decodeIfPresent([AppException].self, forKey: .exceptions) ?? Self.defaultExceptions()
         pinnedWindowKeys = try c.decodeIfPresent([String].self, forKey: .pinnedWindowKeys) ?? []
         snapping = try c.decodeIfPresent(WindowSnappingSettings.self, forKey: .snapping) ?? WindowSnappingSettings()
+        workspaceLayouts = try c.decodeIfPresent([WorkspaceLayout].self, forKey: .workspaceLayouts) ?? []
     }
 
     static func defaultShortcuts() -> [ShortcutConfig] {
@@ -328,8 +332,8 @@ struct SettingsPayload: Codable {
             ShortcutConfig(
                 name: "Nur aktive App",
                 isEnabled: true,
-                holdModifiers: [.option],
-                triggerKeyCode: UInt16(kVK_ANSI_Grave),
+                holdModifiers: [.command, .option],
+                triggerKeyCode: UInt16(kVK_Tab),
                 appFilter: .activeApp,
                 spaceFilter: .allSpaces,
                 screenFilter: .allScreens,
@@ -389,18 +393,64 @@ final class AppSettings: ObservableObject {
     }
 
     private init() {
+        let previewMigrationKey = "dev.cmdtab.migrated.previewDefaultOff.v1"
+        let universalMigrationKey = "dev.cmdtab.migrated.universalShortcuts.v1"
+
         if let data = UserDefaults.standard.data(forKey: storageKey),
            var decoded = try? JSONDecoder().decode(SettingsPayload.self, from: data) {
-            let migrationKey = "dev.cmdtab.migrated.previewDefaultOff.v1"
-            if !UserDefaults.standard.bool(forKey: migrationKey) {
+            if !UserDefaults.standard.bool(forKey: previewMigrationKey) {
                 decoded.showLivePreview = false
-                UserDefaults.standard.set(true, forKey: migrationKey)
+                UserDefaults.standard.set(true, forKey: previewMigrationKey)
+            }
+            if !UserDefaults.standard.bool(forKey: universalMigrationKey) {
+                Self.migrateUniversalShortcuts(in: &decoded)
+                UserDefaults.standard.set(true, forKey: universalMigrationKey)
             }
             self.payload = decoded
             save()
         } else {
-            UserDefaults.standard.set(true, forKey: "dev.cmdtab.migrated.previewDefaultOff.v1")
+            UserDefaults.standard.set(true, forKey: previewMigrationKey)
+            UserDefaults.standard.set(true, forKey: universalMigrationKey)
             self.payload = SettingsPayload()
+        }
+    }
+
+    private static func migrateUniversalShortcuts(in payload: inout SettingsPayload) {
+        let switcherAlreadyUsesTarget = payload.shortcuts.contains {
+            $0.holdModifiers == [.command, .option] && $0.triggerKeyCode == UInt16(kVK_Tab)
+        }
+        if !switcherAlreadyUsesTarget {
+            for idx in payload.shortcuts.indices {
+                if payload.shortcuts[idx].holdModifiers == [.option]
+                    && payload.shortcuts[idx].triggerKeyCode == UInt16(kVK_ANSI_Grave) {
+                    payload.shortcuts[idx].holdModifiers = [.command, .option]
+                    payload.shortcuts[idx].triggerKeyCode = UInt16(kVK_Tab)
+                    break
+                }
+            }
+        }
+
+        let ctrlOpt: ModifierFlags = [.control, .option]
+        var usedSnapCombos = Set(payload.snapping.shortcuts.values)
+        for layout in payload.workspaceLayouts {
+            if let combo = layout.shortcut {
+                usedSnapCombos.insert(combo)
+            }
+        }
+
+        let snapMigrations: [(SnapAction, UInt16, UInt16)] = [
+            (.smaller, UInt16(kVK_ANSI_Minus), UInt16(kVK_ANSI_S)),
+            (.larger, UInt16(kVK_ANSI_Equal), UInt16(kVK_ANSI_L)),
+            (.toggleSidePanel, UInt16(kVK_ANSI_Backslash), UInt16(kVK_ANSI_P))
+        ]
+        for (action, oldKeyCode, newKeyCode) in snapMigrations {
+            let oldCombo = SnapKeyCombo(modifiers: ctrlOpt, keyCode: oldKeyCode)
+            let newCombo = SnapKeyCombo(modifiers: ctrlOpt, keyCode: newKeyCode)
+            if payload.snapping.shortcut(for: action) == oldCombo && !usedSnapCombos.contains(newCombo) {
+                payload.snapping.setShortcut(newCombo, for: action)
+                usedSnapCombos.remove(oldCombo)
+                usedSnapCombos.insert(newCombo)
+            }
         }
     }
 
@@ -464,8 +514,22 @@ enum KeyCodeTranslator {
         case kVK_Tab: return "⇥"
         case kVK_Space: return "Space"
         case kVK_Return: return "↩"
+        case kVK_ANSI_KeypadEnter: return "⌤"
         case kVK_Escape: return "⎋"
         case kVK_Delete: return "⌫"
+        case kVK_ForwardDelete: return "⌦"
+        case kVK_UpArrow: return "↑"
+        case kVK_DownArrow: return "↓"
+        case kVK_LeftArrow: return "←"
+        case kVK_RightArrow: return "→"
+        default: break
+        }
+
+        if let localized = localizedKeycap(for: keyCode) {
+            return localized
+        }
+
+        switch Int(keyCode) {
         case kVK_ANSI_Grave: return "`"
         case kVK_ISO_Section: return "§"
         case kVK_ANSI_Minus: return "-"
@@ -478,11 +542,6 @@ enum KeyCodeTranslator {
         case kVK_ANSI_Comma: return ","
         case kVK_ANSI_Period: return "."
         case kVK_ANSI_Slash: return "/"
-        case kVK_ForwardDelete: return "⌦"
-        case kVK_UpArrow: return "↑"
-        case kVK_DownArrow: return "↓"
-        case kVK_LeftArrow: return "←"
-        case kVK_RightArrow: return "→"
         case kVK_ANSI_A: return "A"
         case kVK_ANSI_B: return "B"
         case kVK_ANSI_C: return "C"
@@ -520,6 +579,48 @@ enum KeyCodeTranslator {
         case kVK_ANSI_8: return "8"
         case kVK_ANSI_9: return "9"
         default: return "Key(\(keyCode))"
+        }
+    }
+
+    private static func localizedKeycap(for keyCode: UInt16) -> String? {
+        guard let inputSource = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
+              let rawLayoutPtr = TISGetInputSourceProperty(inputSource, kTISPropertyUnicodeKeyLayoutData) else {
+            return nil
+        }
+
+        let layoutData = Unmanaged<CFData>.fromOpaque(rawLayoutPtr).takeUnretainedValue()
+        guard let bytePtr = CFDataGetBytePtr(layoutData) else {
+            return nil
+        }
+
+        return bytePtr.withMemoryRebound(to: UCKeyboardLayout.self, capacity: 1) { keyboardLayout in
+            var deadKeyState: UInt32 = 0
+            var chars = [UniChar](repeating: 0, count: 4)
+            var actualLength: Int = 0
+
+            let status = UCKeyTranslate(
+                keyboardLayout,
+                keyCode,
+                UInt16(kUCKeyActionDisplay),
+                0,
+                UInt32(LMGetKbdType()),
+                OptionBits(kUCKeyTranslateNoDeadKeysBit),
+                &deadKeyState,
+                chars.count,
+                &actualLength,
+                &chars
+            )
+
+            guard status == noErr, actualLength > 0 else {
+                return nil
+            }
+
+            let raw = String(utf16CodeUnits: chars, count: actualLength)
+            if raw.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) {
+                let cleaned = raw.trimmingCharacters(in: .controlCharacters)
+                return cleaned.isEmpty ? nil : cleaned.uppercased()
+            }
+            return raw.isEmpty ? nil : raw.uppercased()
         }
     }
 }
